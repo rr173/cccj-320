@@ -11,15 +11,18 @@ then receives the redacted public projection.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header
 
 from .. import engine
 from ..database import db_conn
 from ..engine import ApiError
 from ..flow import FlowDef, save_flow
-from ..schemas import (AnswerRequest, HandoffConfirmRequest,
-                       HandoffCreateRequest, OccRequest,
-                       RegisterMediumRequest, StartSessionRequest)
+from ..schemas import (AnswerRequest, BranchRequest, CopyRequest, EndRequest,
+                       HandoffConfirmRequest, HandoffCreateRequest,
+                       MediumBranchRequest, OccRequest, RegisterMediumRequest,
+                       ReservationRequest, ReservationTokenRequest,
+                       ReturnRequest, StaffLoanRequest, StartSessionRequest,
+                       TitleRequest)
 
 router = APIRouter(prefix="/api")
 
@@ -116,9 +119,82 @@ def revoke_answer(session_id: str, req: OccRequest,
 
 
 @router.post("/sessions/{session_id}/end")
-def end_session(session_id: str, req: OccRequest,
+def end_session(session_id: str, req: EndRequest,
                 x_medium_id: str = Header(...),
                 x_session_token: str = Header(...),
                 x_input_token: str = Header(...)):
+    pickup = req.pickup.model_dump() if req.pickup is not None else None
     return engine.end_session(session_id, x_medium_id, x_session_token,
-                              x_input_token, req.occ)
+                              x_input_token, req.occ, pickup)
+
+
+# --------------------------------------------------------------------------- #
+# library reservations / hold pickup
+# --------------------------------------------------------------------------- #
+
+@router.post("/admin/branches", status_code=201)
+def register_branch(req: BranchRequest):
+    return engine.register_branch(req.branch_id, req.name)
+
+
+@router.post("/admin/media/{medium_id}/branch")
+def register_medium_branch(medium_id: str, req: MediumBranchRequest):
+    if req.medium_id != medium_id:
+        raise ApiError(422, "MEDIUM_MISMATCH",
+                       "path and body medium ids differ")
+    return engine.register_medium_branch(medium_id, req.branch_id)
+
+
+@router.post("/admin/titles", status_code=201)
+def register_title(req: TitleRequest):
+    return engine.register_title(req.title_id, req.title)
+
+
+@router.post("/admin/copies", status_code=201)
+def register_copy(req: CopyRequest):
+    return engine.register_copy(req.item_code, req.title_id, req.branch_id)
+
+
+@router.post("/admin/returns", status_code=201)
+def register_return(req: ReturnRequest):
+    return engine.register_return(req.item_code, req.return_branch)
+
+
+@router.post("/admin/loans", status_code=201)
+def register_loan(req: StaffLoanRequest):
+    return engine.register_loan(req.reservation_id, req.item_code)
+
+
+@router.post("/reservations", status_code=201)
+def create_reservation(req: ReservationRequest):
+    return engine.create_reservation(req.title_id, req.preferred_branches)
+
+
+def _reservation_token(x_reservation_token: str) -> str:
+    return x_reservation_token
+
+
+@router.get("/reservations/{reservation_id}")
+def get_reservation(reservation_id: str,
+                    x_reservation_token: str = Header(...)):
+    return engine.get_reservation(reservation_id,
+                                  _reservation_token(x_reservation_token))
+
+
+@router.post("/reservations/{reservation_id}/confirm")
+def confirm_reservation(reservation_id: str, req: ReservationTokenRequest,
+                        x_reservation_token: str = Header(...)):
+    if req.reservation_token != x_reservation_token:
+        raise ApiError(401, "BAD_RESERVATION_TOKEN",
+                       "body and header credentials differ")
+    return engine.confirm_reservation(reservation_id, x_reservation_token,
+                                      req.proposal_id)
+
+
+@router.post("/reservations/{reservation_id}/cancel")
+def cancel_reservation(reservation_id: str, req: ReservationTokenRequest,
+                       x_reservation_token: str = Header(...)):
+    if req.reservation_token != x_reservation_token:
+        raise ApiError(401, "BAD_RESERVATION_TOKEN",
+                       "body and header credentials differ")
+    return engine.cancel_reservation(reservation_id, x_reservation_token)

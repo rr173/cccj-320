@@ -2,6 +2,8 @@
 
 Python + FastAPI + SQLite 的会话控制后端。**只做会话编排，不直接控制硬件**；
 大屏、小屏、盲文键盘都是通过同一套 HTTP 接口接入的「介质（medium）」。
+在此之上提供**图书预约取书**：多分馆占位提议 + 到馆扫码，在一次结束动作里
+同时结束会话、核销预约并借出副本。
 
 ## 需求对应的设计要点
 
@@ -79,18 +81,104 @@ SQLite WAL 的写锁把并发请求串行化：竞争失败的一方拿到 409�
 并在事后校验数据库不变量（出现次连续、当前出现次恒为 pending、
 每个已答出现次恰好一条有效答案等）。
 
-## 目录结构
+### 7. 图书预约取书（多分馆占位 + 到馆扫码核销）
 
+读者不必先猜哪家分馆有书：提交书目和**按偏好排列的可取分馆**，服务端在库存
+之间做占位提议；到馆后在柜机扫一册书，即可在一次结束动作里同时结束会话、
+核销预约并借出副本。
+
+#### 7.1 库存、副本与占位额度
+
+- 馆员用 `POST /api/admin/copies` 登记带**唯一册码**（`item_code`）的实体副本，
+  副本记录所属 `branch_id`；册码在目录生命周期内唯一（重复登记返回 409）。
+- 某一分馆的「可提议额度」= 该分馆 `available` 副本数 − 该分馆的**有效占位**数。
+  有效占位指已确认且未过期的预约；已借出的副本（`on_loan`）不在额度内。
+- 浪费的额度会因**惰性过期**在下次读写该书目时自动释放：到期即不可取，不依赖
+  馆员清理；释放后立即参与重新分配。
+- 占位提议**不承诺具体册码**：确认时只锁定该分馆的一个额度（内部记录一册
+  用于审计），取书时允许扫描该分馆**任一**同书目在库副本。
+
+#### 7.2 分配规则（`engine._match_reservations`）
+
+对每个书目，把「等待中」的读者与分馆的可用副本做二分图匹配，按以下优先级：
+
+1. **覆盖尽可能多的读者**（最大基数匹配）；
+2. 能覆盖同样多人时，**按服务端收件先后**（`queue_seq`，创建时分配、永不重排）
+   优先覆盖队首第一个有区别的请求——增广路径只会挤占更晚的读者；
+3. 确定覆盖集合后，再按同一顺序**尽量满足每位读者的分馆偏好**：在保持最大
+   覆盖的前提下，让最早读者的偏好优先，各自落到其偏好序列中尽可能靠前的分馆。
+
+例：甲早到、接受东馆和西馆，乙晚到、只接受东馆，两馆各一册 → 甲得西馆、乙得
+东馆（覆盖 2 人优先于满足甲的第一偏好）。`tests/test_reservations.py`
+覆盖了该示例、队列公平与偏好优先等场景。
+
+未确认的提议可随库存和队列变化改派；每次改派都会写入新的提议行、作废旧提议
+（见 7.3）。
+
+#### 7.3 确认必须对应当前提议
+
+`POST /api/reservations/{id}/confirm`（`X-Reservation-Token`，可选 body 字段
+`proposal_id` 钉住所看到的那一条提议）：
+
+- 分馆不变且提议未被中断时有效；
+- **取消提议或改派后旧提议即失效**，即使库存变化后又改回原分馆也不行——每次
+  改派都会生成新的 `proposal_id`；
+- 确认成功后保留该分馆一册额度至取书、取消或取书期限届满，期间不再参与改派。
+
+取书期限自确认时刻起算，由服务端配置 `KIOSK_PICKUP_TTL`（秒，默认 86400），
+落库到 `proposal.expires_at`；查询与处理请求时都会先做惰性过期，因此腾出的额度
+不依赖任何后台清理。
+
+#### 7.4 结束时预约取书
+
+馆员可用 `POST /api/admin/media/{medium_id}/branch` 登记柜机所属分馆。公开柜机
+不必绑定；一旦带上 `pickup` 结束，其 `branch_id` 才参与校验。
+
+`POST /api/sessions/{id}/end` 的 body 可带 `pickup`：
+
+```json
+{ "occ": 7, "pickup": {
+    "reservation_id": "...", "reservation_token": "...", "item_code": "E-0001" } }
+```
+
+只有当**柜机分馆、预约状态、副本**三者吻合时才同时结束会话、核销预约并借出：
+柜机已绑定且与副本所在分馆一致、预约处于有效确认且未过期、副本属同一书目且在库、
+册码存在。任一项不符都以 4xx 拒绝，**取书失败不结束会话**，可在同一会话改扫正确
+副本或正确柜机重试。校验使用**实际发起结束请求的柜机**（而非会话焦点历史），
+因此会话交接后会按实际结束端的归属校验。
+
+成功时在同一事务内：副本 `available→on_loan`、写入借阅记录、预约 `fulfilled`，
+并在会话的私密收据中加入 `loan_receipt`。借阅回执遵守现有私密可见性——只在
+凭会话凭证重连时返回，未带凭证的请求（含公共屏）看不到；**未带 `pickup` 的普通
+结束保持原有行为与响应形状**。
+
+#### 7.5 归还与后台账台
+
+- `POST /api/admin/returns`：登记归还，必须给出**实际归还分馆**；副本随之前往该
+  分馆并重新可借，归还记录保留 `return_branch`。
+- `POST /api/admin/loans`：馆员后台账台借出，遵守同样的占位与唯一借出约束。
+
+#### 7.6 并发保证
+
+确认、取消、到期重分配、扫码核销与归还全部在单个 `BEGIN IMMEDIATE` 事务内完成
+「检查 + 变更」，因此不会出现超额占位、重复借出、或「只结束会话却没有借阅记录」。
+`tests/test_reservation_stress.py` 用多线程反复建单/确认/取消/取书/归还，并在事后
+校验不变量：每分馆有效占位 ≤ 副本数、每预约至多一条有效提议、每册至多一条未归还
+借阅、每条 `claimed` 提议恰有一条借阅记录。
+
+## 目录结构
 ```
 app/
   database.py   SQLite 连接、WAL 配置、表结构与三种内置介质
   security.py   令牌生成/哈希、UTC 时间
   flow.py       流程模型与有向图校验、流程持久化
-  engine.py     全部会话状态机（事务、可见性投影、交接、撤回、结束）
+  errors.py     共享的 ApiError
+  engine.py     会话状态机 + 预约/取书引擎（事务、可见性投影、分配算法）
   schemas.py    HTTP 请求模型（extra=forbid）
   api/routes.py FastAPI 路由
   main.py       应用工厂
-tests/          39 个测试：图校验、可见性、交接、撤回、生命周期、并发与压力
+tests/          80 个测试：图校验、可见性、交接、撤回、生命周期、预约分配、
+                取书核销、并发与压力
 examples/       示例流程 JSON
 ```
 
@@ -101,6 +189,7 @@ pip install -r requirements.txt
 # 可选环境变量
 export KIOSK_DB_PATH=/tmp/kiosk.db        # 默认 ./kiosk.db
 export KIOSK_HANDOFF_TTL=300              # 交接确认有效期（秒）
+export KIOSK_PICKUP_TTL=86400             # 确认后的取书期限（秒）
 uvicorn app.main:app --reload
 # 交互式文档：http://127.0.0.1:8000/docs
 ```
@@ -111,6 +200,47 @@ uvicorn app.main:app --reload
 curl -X POST localhost:8000/api/admin/flows \
   -H 'content-type: application/json' \
   --data @examples/library_flow.json
+```
+
+完整预约→取书流程可运行示例（需先启动服务）：
+
+```bash
+python examples/reservation_pickup_demo.py
+```
+
+其最小 curl 序列：
+
+```bash
+# 馆员：分馆 / 柜机归属 / 书目 / 副本
+curl -X POST localhost:8000/api/admin/branches \
+  -H 'content-type: application/json' -d '{"branch_id":"east","name":"East"}'
+curl -X POST localhost:8000/api/admin/media/screen_large/branch \
+  -H 'content-type: application/json' -d '{"medium_id":"screen_large","branch_id":"east"}'
+curl -X POST localhost:8000/api/admin/titles \
+  -H 'content-type: application/json' -d '{"title_id":"dune","title":"Dune"}'
+curl -X POST localhost:8000/api/admin/copies \
+  -H 'content-type: application/json' \
+  -d '{"item_code":"E-DUNE-1","title_id":"dune","branch_id":"east"}'
+
+# 读者：预约（返回 reservation_token 与当前提议）
+curl -X POST localhost:8000/api/reservations \
+  -H 'content-type: application/json' \
+  -d '{"title_id":"dune","preferred_branches":["east","west"]}'
+# 确认当前提议（令牌同上，来自预约响应）
+curl -X POST localhost:8000/api/reservations/$RID/confirm \
+  -H "X-Reservation-Token: $RTOKEN" \
+  -H 'content-type: application/json' -d "{\"reservation_token\":\"$RTOKEN\"}"
+
+# 到柜机结束会话并取书（会话三个凭证头不变，body 增加 pickup）
+curl -X POST localhost:8000/api/sessions/$SID/end \
+  -H "X-Medium-Id: screen_large" -H "X-Session-Token: $STOKEN" \
+  -H "X-Input-Token: $ITOKEN" -H 'content-type: application/json' \
+  -d "{\"occ\":$OCC,\"pickup\":{\"reservation_id\":\"$RID\",\"reservation_token\":\"$RTOKEN\",\"item_code\":\"E-DUNE-1\"}}"
+
+# 归还：登记实际归还分馆
+curl -X POST localhost:8000/api/admin/returns \
+  -H 'content-type: application/json' \
+  -d '{"item_code":"E-DUNE-1","return_branch":"west"}'
 ```
 
 ## 主要接口
@@ -128,7 +258,17 @@ curl -X POST localhost:8000/api/admin/flows \
 | `POST /api/sessions/{id}/handoffs` | 发起交接 | 三个凭证头 |
 | `POST /api/handoffs/confirm` | 目标端凭凭证+确认码接管 | `X-Session-Token` |
 | `GET  /api/handoffs/{id}/receipt` | 交接/超时回执（不含步骤内容） | `X-Session-Token` |
-| `POST /api/sessions/{id}/end` | 结束动作 | 三个凭证头 |
+| `POST /api/sessions/{id}/end` | 结束动作（可选 `pickup` 预约取书） | 三个凭证头 |
+| `POST /api/admin/branches` | 登记分馆 | — |
+| `POST /api/admin/media/{medium_id}/branch` | 登记柜机所属分馆 | — |
+| `POST /api/admin/titles` | 登记书目 | — |
+| `POST /api/admin/copies` | 登记实体副本（唯一册码 + 分馆） | — |
+| `POST /api/admin/returns` | 登记归还（含实际归还分馆） | — |
+| `POST /api/admin/loans` | 馆员后台账台借出 | — |
+| `POST /api/reservations` | 提交预约（书目 + 偏好分馆序列），返回预约凭证 | — |
+| `GET  /api/reservations/{id}` | 查看提议/状态/队列位置 | `X-Reservation-Token` |
+| `POST /api/reservations/{id}/confirm` | 确认当前提议（可带 `proposal_id`） | `X-Reservation-Token` |
+| `POST /api/reservations/{id}/cancel` | 取消预约（幂等） | `X-Reservation-Token` |
 
 ## 测试
 
@@ -138,13 +278,22 @@ PYTHONPATH=. pytest tests/ -q
 
 覆盖：图校验 9 项、可见性投影、交接全分支（未确认/错码/过期/能力不足/
 occ 漂移/并发确认）、撤回剪枝与汇合重答、结束可见性、
-重复/晚到请求拒绝，以及多线程压力测试与数据库不变量校验。
+重复/晚到请求拒绝；预约分配（最大覆盖、队列公平、偏好优先、改派失效、
+惰性过期、并发确认/取消）、取书核销（分支/过期/错册/双借、交接后按实际柜机
+校验、回执私密性）、归还与后台借出；以及多线程压力测试与数据库不变量校验。
 
 ## 明确的边界与取舍
 
-- 不做认证体系：会话凭证即本人证明，由起始介质当面交付；生产部署应置于
-  TLS 之后并给管理端加鉴权。
-- 不做硬件控制：介质能力由登记数据 `private_capable` 表达。
-- 过期处理采用惰性过期（读/写时判定），不依赖后台定时任务。
+- 不做认证体系：会话凭证、预约凭证即本人证明，由起始介质/提交端当面交付；
+  生产部署应置于 TLS 之后并给管理端加鉴权。
+- 不做硬件控制：介质能力由登记数据 `private_capable` 表达，柜机与分馆的对应
+  由登记数据 `medium_branch` 表达。
+- 过期处理采用惰性过期（读/写时判定），不依赖后台定时任务；取书期限、交接
+  TTL 同理。
+- 令牌明文只在生成它的那个响应里出现（会话凭证、输入令牌、预约凭证）；
+  数据库仅存哈希。
+- 预约取书不承诺具体册码：内部记录的副本仅作审计，取书接受同分馆任一在库
+  同书目副本。
+- 未绑定分馆的柜机可正常提供普通会话，但不能执行预约取书。
 - 令牌明文只在生成它的那个响应里出现；数据库仅存哈希，丢失后只能凭会话
   凭证在焦点介质上换发新输入令牌，旧令牌随即失效。
