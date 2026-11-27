@@ -1,0 +1,65 @@
+{
+  "flow_id": "library_demo",
+  "start_step_id": "welcome",
+  "steps": [
+    {
+      "step_id": "welcome",
+      "title": "Welcome",
+      "prompt": "Which service do you need?",
+      "visibility": "parallel",
+      "terminal": false,
+      "choices": [
+        {"value": "book", "label": "Borrow a book"},
+        {"value": "account", "label": "Account services"}
+      ]
+    },
+    {
+      "step_id": "id_ask",
+      "title": "Identity verification",
+      "prompt": "Enter your private reader ID on the braille keyboard",
+      "visibility": "private",
+      "terminal": false,
+      "choices": [{"value": "ok", "label": "Identity confirmed"}]
+    },
+    {
+      "step_id": "book_branch",
+      "title": "Choose a section",
+      "prompt": "Pick a library section",
+      "visibility": "parallel",
+      "terminal": false,
+      "choices": [{"value": "fic", "label": "Fiction"}]
+    },
+    {
+      "step_id": "acct_branch",
+      "title": "Account action",
+      "prompt": "Pick an account action",
+      "visibility": "parallel",
+      "terminal": false,
+      "choices": [{"value": "fine", "label": "Pay a fine"}]
+    },
+    {
+      "step_id": "join",
+      "title": "Summary",
+      "prompt": "Please confirm the summary",
+      "visibility": "parallel",
+      "terminal": false,
+      "choices": [{"value": "yes", "label": "Confirm"}]
+    },
+    {
+      "step_id": "done",
+      "title": "Finished",
+      "prompt": "Your request is complete",
+      "visibility": "parallel",
+      "terminal": true,
+      "choices": []
+    }
+  ],
+  "edges": [
+    {"from": "welcome", "on_value": "book", "target": "id_ask"},
+    {"from": "welcome", "on_value": "account", "target": "acct_branch"},
+    {"from": "id_ask", "on_value": "ok", "target": "book_branch"},
+    {"from": "book_branch", "on_value": "fic", "target": "join"},
+    {"from": "acct_branch", "on_value": "fine", "target": "join"},
+    {"from": "join", "on_value": "yes", "target": "done"}
+  ]
+}
