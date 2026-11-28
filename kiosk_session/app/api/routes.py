@@ -11,18 +11,19 @@ then receives the redacted public projection.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Header, Response
 
-from .. import engine
+from .. import engine, inventory
 from ..database import db_conn
 from ..engine import ApiError
 from ..flow import FlowDef, save_flow
 from ..schemas import (AnswerRequest, BranchRequest, CopyRequest, EndRequest,
                        HandoffConfirmRequest, HandoffCreateRequest,
-                       MediumBranchRequest, OccRequest, RegisterMediumRequest,
-                       ReservationRequest, ReservationTokenRequest,
-                       ReturnRequest, StaffLoanRequest, StartSessionRequest,
-                       TitleRequest)
+                       InventoryOpenRequest, InventoryRecoveryRequest,
+                       InventoryScanRequest, MediumBranchRequest,
+                       OccRequest, RegisterMediumRequest, ReservationRequest,
+                       ReservationTokenRequest, ReturnRequest,
+                       StaffLoanRequest, StartSessionRequest, TitleRequest)
 
 router = APIRouter(prefix="/api")
 
@@ -198,3 +199,57 @@ def cancel_reservation(reservation_id: str, req: ReservationTokenRequest,
         raise ApiError(401, "BAD_RESERVATION_TOKEN",
                        "body and header credentials differ")
     return engine.cancel_reservation(reservation_id, x_reservation_token)
+
+
+# --------------------------------------------------------------------------- #
+# branch inventory (staff): open / scan / close / dispose / recovery
+#
+# Scans observe physical copies on the shelves while loans and returns keep
+# running; they are a separate workflow from reservation pickup.
+# --------------------------------------------------------------------------- #
+
+
+@router.post("/admin/inventories", status_code=201)
+def open_inventory(req: InventoryOpenRequest):
+    return inventory.open_inventory(req.branch_id)
+
+
+@router.get("/admin/inventories")
+def list_inventories(branch_id: str | None = None):
+    return inventory.list_inventories(branch_id)
+
+
+@router.get("/admin/inventories/{inventory_id}")
+def get_inventory(inventory_id: str):
+    return inventory.get_inventory(inventory_id)
+
+
+@router.post("/admin/inventories/{inventory_id}/scans", status_code=201)
+def scan_inventory(inventory_id: str, req: InventoryScanRequest, response: Response):
+    payload = inventory.scan_inventory(inventory_id, req.item_code)
+    # A repeated scan changes nothing: acknowledge it as an idempotent 200
+    # rather than a new 201 resource creation.
+    if payload["scan"]["duplicate"]:
+        response.status_code = 200
+    return payload
+
+
+@router.post("/admin/inventories/{inventory_id}/close")
+def close_inventory(inventory_id: str):
+    return inventory.close_inventory(inventory_id)
+
+
+@router.post("/admin/inventories/{inventory_id}/dispose")
+def dispose_inventory(inventory_id: str):
+    return inventory.dispose_inventory(inventory_id)
+
+
+@router.post("/admin/recoveries", status_code=201)
+def register_recovery(req: InventoryRecoveryRequest):
+    return inventory.register_recovery(
+        req.item_code, req.branch_id, req.disposition_id)
+
+
+@router.get("/admin/dispositions/{disposition_id}")
+def get_disposition(disposition_id: str):
+    return inventory.get_disposition(disposition_id)

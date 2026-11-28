@@ -166,19 +166,97 @@ SQLite WAL 的写锁把并发请求串行化：竞争失败的一方拿到 409�
 校验不变量：每分馆有效占位 ≤ 副本数、每预约至多一条有效提议、每册至多一条未归还
 借阅、每条 `claimed` 提议恰有一条借阅记录。
 
+### 8. 分馆盘点（照常借还下的在库清点）
+
+馆员按分馆开盘，在借还业务不中断的情况下扫描馆内实物；扫描的是**架上的册**，
+不是借还请求。整套流程：开盘 → 扫册码 → 结盘看差异 → 确认处置 →（日后）登记找回。
+
+#### 8.1 冻结的盘点对象与在库事件流
+
+- `POST /api/admin/inventories`（body 给 `branch_id`）开盘。对象集在开盘事务内
+  一次性冻结：**开盘那一刻该分馆 `available` 且在馆的册**；开盘后才入库（归还/
+  找回）的册不会补进本单，扫到会以 `NOT_INVENTORY_OBJECT` 拒绝。
+- 同一分馆同时只允许一张 `open` 盘点单（重复开盘返回 `INVENTORY_ALREADY_OPEN`）；
+  不同分馆互不影响，可并行各开各的。
+- 表 `stock_event` 追加记录每册进出「该馆可借库存」的全部事件
+  （`entered/left`，原因含 `return/checkout/marked_missing/recovered`），
+  自增 `event_id` 与时间无关，因此同一毫秒内的连续事务也能正确判定先后。
+  盘点单保存开盘时的事件高水位 `base_event_id`。
+
+#### 8.2 扫描规则
+
+`POST /api/admin/inventories/{id}/scans`（body 给 `item_code`）：
+
+- 只有「本单对象 **且** 开盘后从未离开过该馆可借库存」的册才记为有效扫描；
+  开盘后被借出过（或被另一轮盘点标缺）的册即使后来还回原馆，也返回
+  `COPY_CIRCULATED`，不能再成为有效扫描；
+- 重复扫描不重复计数：首次返回 201，重复返回 200 且 `scan.duplicate=true`；
+- 册码不存在返回 `COPY_NOT_FOUND`；已结盘的单不再接收扫描
+  （`INVENTORY_NOT_OPEN`）。
+
+#### 8.3 结盘：固定的每册结果
+
+`POST /api/admin/inventories/{id}/close` 对每个冻结对象计算一次结果并落库
+（`inventory_line.result`），之后不再随借还改写：
+
+| 结果 | 判定 |
+|---|---|
+| `circulated` 已流转 | 开盘后至少离开过一次该馆可借库存——无论是否扫到、是否后来回到原馆 |
+| `seen` 已见 | 从未离开且扫到 |
+| `shortage` 短缺 | 从未离开且没扫到 |
+
+结盘后扫描一律拒绝；重复结盘直接返回**首次**生成的报告（同一 `closed_at`），
+不重新计算。`GET /api/admin/inventories/{id}` 可随时读取整单及计数。
+
+#### 8.4 复核处置（确认整张报告）
+
+`POST /api/admin/inventories/{id}/dispose` 由馆员确认整张结盘报告。每个短缺册在
+同一事务内独立判定：
+
+- 仍处于开盘以来**同一次连续在库期间**（开盘基线后没有任何库存事件）的短缺册
+  转为缺册：副本置 `missing`、写入 `marked_missing` 处置记录、追加 `left` 事件，
+  并立即从可借库存剔除；
+- 期间借还过、被其他盘点先标缺、已借出或已转馆的册**跳过并在处置回执
+  `skipped` 中逐条说明原因**，不影响同单其他册；
+- 处置可晚于下一张单的开盘或结盘再做；重复确认返回首次回执，不再次处置
+  （同册至多一条 `marked_missing`）。
+
+#### 8.5 缺册与找回
+
+- 缺册立即不算可借库存：柜机取书与馆员后台出借都拒绝（`COPY_MISSING`），
+  归还接口也不能让它复活（只能走找回）。
+- 已有**已确认**的预约保留原分馆与取书期限，即使实物暂时少于承诺；缺册不能
+  支撑新提议——标缺/找回后按现有分配规则（`_sync_title`）重跑等待队列，
+  已确认的占位不受影响，剩余可借实物仍可兑现该馆相符的有效预约。
+- `POST /api/admin/recoveries` 找回：必须在**原馆**扫描实物，并引用使这册转为
+  缺册的那一条处置记录（`copy.current_disposition_id`）。旧处置记录不能解除
+  另一轮缺册（`DISPOSITION_SUPERSEDED`）；找回后副本恢复 `available`、追加
+  `entered/recovered` 事件并重新参与分配。
+- `GET /api/admin/dispositions/{id}` 可查处置记录；`GET /api/admin/inventories`
+  可按分馆列出全部盘点单。
+
+#### 8.6 并发与数据兼容
+
+扫描、借还、结盘、处置、找回与预约请求全部在单个 `BEGIN IMMEDIATE` 事务内完成
+「检查 + 变更」，由 SQLite 写锁串行化，按服务端实际生效先后判定：不会出现库存
+已变而预约仍能确认旧提议，也不会出现借出与标缺同时占用同一册。旧数据库通过
+`init_db` 自动迁移（重建带 `missing` 状态的 `copy` 表、补齐库存事件），已有
+副本、借阅、预约、会话数据全部保留。
+
 ## 目录结构
 ```
 app/
-  database.py   SQLite 连接、WAL 配置、表结构与三种内置介质
+  database.py   SQLite 连接、WAL 配置、表结构、旧库迁移与三种内置介质
   security.py   令牌生成/哈希、UTC 时间
   flow.py       流程模型与有向图校验、流程持久化
   errors.py     共享的 ApiError
   engine.py     会话状态机 + 预约/取书引擎（事务、可见性投影、分配算法）
+  inventory.py  分馆盘点引擎（开盘/扫描/结盘/处置/找回、库存事件流）
   schemas.py    HTTP 请求模型（extra=forbid）
   api/routes.py FastAPI 路由
   main.py       应用工厂
-tests/          80 个测试：图校验、可见性、交接、撤回、生命周期、预约分配、
-                取书核销、并发与压力
+tests/          114+ 个测试：图校验、可见性、交接、撤回、生命周期、预约分配、
+                取书核销、并发与压力、分馆盘点全流程与旧库迁移
 examples/       示例流程 JSON
 ```
 
@@ -265,6 +343,14 @@ curl -X POST localhost:8000/api/admin/returns \
 | `POST /api/admin/copies` | 登记实体副本（唯一册码 + 分馆） | — |
 | `POST /api/admin/returns` | 登记归还（含实际归还分馆） | — |
 | `POST /api/admin/loans` | 馆员后台账台借出 | — |
+| `POST /api/admin/inventories` | 分馆盘点开盘（冻结当时在库可借册） | — |
+| `GET  /api/admin/inventories` | 盘点单清单（可按 `branch_id` 过滤） | — |
+| `GET  /api/admin/inventories/{id}` | 盘点单详情与结盘报告 | — |
+| `POST /api/admin/inventories/{id}/scans` | 扫描架上实物册码（重复扫描幂等） | — |
+| `POST /api/admin/inventories/{id}/close` | 结盘，固定每册结果（重复读取首次结果） | — |
+| `POST /api/admin/inventories/{id}/dispose` | 确认整张报告，短缺转缺册（幂等） | — |
+| `POST /api/admin/recoveries` | 原馆扫描找回缺册，引用对应处置记录 | — |
+| `GET  /api/admin/dispositions/{id}` | 查询处置记录 | — |
 | `POST /api/reservations` | 提交预约（书目 + 偏好分馆序列），返回预约凭证 | — |
 | `GET  /api/reservations/{id}` | 查看提议/状态/队列位置 | `X-Reservation-Token` |
 | `POST /api/reservations/{id}/confirm` | 确认当前提议（可带 `proposal_id`） | `X-Reservation-Token` |

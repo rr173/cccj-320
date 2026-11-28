@@ -91,3 +91,25 @@ class ReservationTokenRequest(StrictModel):
 class StaffLoanRequest(StrictModel):
     reservation_id: str = Field(min_length=1, max_length=80)
     item_code: str = Field(min_length=1, max_length=80)
+
+
+# --------------------------------------------------------------------------- #
+# branch inventory
+# --------------------------------------------------------------------------- #
+
+
+class InventoryOpenRequest(StrictModel):
+    branch_id: str = Field(min_length=1, max_length=80)
+
+
+class InventoryScanRequest(StrictModel):
+    # A barcode of a physical copy on the shelves — never a loan/return
+    # request identifier.
+    item_code: str = Field(min_length=1, max_length=80)
+
+
+class InventoryRecoveryRequest(StrictModel):
+    item_code: str = Field(min_length=1, max_length=80)
+    branch_id: str = Field(min_length=1, max_length=80)
+    # The marked_missing disposition that created the current missing round.
+    disposition_id: str = Field(min_length=8, max_length=80)

@@ -626,6 +626,10 @@ def register_return(item_code: str, return_branch: str) -> dict:
                         (return_branch,)).fetchone() is None:
             raise ApiError(404, "BRANCH_NOT_FOUND",
                            f"unknown branch {return_branch}")
+        if copy["status"] == "missing":
+            raise ApiError(409, "COPY_MISSING",
+                           "a missing copy must be registered as a recovery "
+                           "against its disposition, not a return")
         if copy["status"] != "on_loan":
             raise ApiError(409, "COPY_NOT_ON_LOAN",
                            "this copy is not currently on loan")
@@ -645,6 +649,8 @@ def register_return(item_code: str, return_branch: str) -> dict:
         conn.execute(
             "UPDATE copy SET status='available', branch_id=? WHERE item_code=?",
             (return_branch, item_code))
+        _record_stock_event(conn, item_code, return_branch,
+                            "entered", "return", ts)
         _sync_title(conn, copy["title_id"], ts)
         conn.commit()
     return {"item_code": item_code, "loan_id": loan["loan_id"],
@@ -678,6 +684,9 @@ def register_loan(reservation_id: str, item_code: str) -> dict:
                             (item_code,)).fetchone()
         if copy is None:
             raise ApiError(404, "COPY_NOT_FOUND", "unknown copy")
+        if copy["status"] == "missing":
+            raise ApiError(409, "COPY_MISSING",
+                           "this copy is marked missing and cannot be lent")
         if copy["status"] != "available":
             raise ApiError(409, "COPY_NOT_AVAILABLE",
                            "this copy is already on loan")
@@ -898,6 +907,21 @@ def cancel_reservation(reservation_id: str, token: str) -> dict:
 # library: checkout (shared by session end and staff loan)
 # --------------------------------------------------------------------------- #
 
+def _record_stock_event(conn: sqlite3.Connection, item_code: str,
+                        branch_id: str, kind: str, reason: str,
+                        ts: str) -> None:
+    """Append a borrowable-stock membership transition.
+
+    The append-only log is what lets inventory decide whether a copy ever
+    left a branch's borrowable stock while a sheet was open, without any
+    background reconciliation.
+    """
+    conn.execute(
+        "INSERT INTO stock_event(item_code, branch_id, kind, reason, "
+        "created_at) VALUES (?, ?, ?, ?, ?)",
+        (item_code, branch_id, kind, reason, ts))
+
+
 def _checkout(conn: sqlite3.Connection, res: sqlite3.Row,
               prop: sqlite3.Row, copy: sqlite3.Row, ts: str,
               session_id: str | None,
@@ -912,6 +936,10 @@ def _checkout(conn: sqlite3.Connection, res: sqlite3.Row,
     conn.execute(
         "UPDATE copy SET status='on_loan' WHERE item_code=?",
         (copy["item_code"],))
+    # Leaving the shelves means leaving the branch's borrowable stock, even
+    # though the row still names its home branch.
+    _record_stock_event(conn, copy["item_code"], prop["branch_id"],
+                        "left", "checkout", ts)
     conn.execute(
         "INSERT INTO loan(loan_id, reservation_id, item_code, title_id, "
         "branch_id, session_id, checkout_medium, borrowed_at) "
@@ -997,6 +1025,9 @@ def _pickup_error_code(conn: sqlite3.Connection, res: sqlite3.Row,
     if branch != copy["branch_id"]:
         return (409, "WRONG_BRANCH",
                 "scanned copy is not held at this kiosk's branch")
+    if copy["status"] == "missing":
+        return (409, "COPY_MISSING",
+                "scanned copy is marked missing and cannot be picked up")
     if copy["status"] != "available":
         return (409, "COPY_NOT_AVAILABLE", "scanned copy is not on the shelf")
     return None
