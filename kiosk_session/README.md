@@ -243,6 +243,57 @@ SQLite WAL 的写锁把并发请求串行化：竞争失败的一方拿到 409�
 `init_db` 自动迁移（重建带 `missing` 状态的 `copy` 表、补齐库存事件），已有
 副本、借阅、预约、会话数据全部保留。
 
+### 9. 分馆馆藏调拨（封装箱、中转接力与拒收退回）
+
+馆员把分馆之间的馆藏调拨纳入同一后端。调拨以**封装箱**为单位：起运馆按册码
+登记装箱和行程，行程可以直达或经过**一个中转馆**；目的馆签收后逐册核对，
+接收的册入目的馆可借库存，拒收的册由目的馆另行退回起运馆。完整馆员接口说明见
+[`docs/transfer_api.md`](docs/transfer_api.md)。
+
+#### 9.1 登记不占库存，首次发交全箱校验
+
+- `POST /api/admin/transfers` 按箱号登记起运馆、目的馆、可选的一个中转馆和
+  册码清单。登记只落装箱清单与行程，**不改册状态、不占库存**；同一册允许同时
+  出现在多张未发交的装箱单上。
+- `POST /api/admin/transfers/{box_code}/dispatch` 首次发交时做**全有或全无**
+  校验：箱内每册仍在起运馆 `available`，且发交后各受影响书目剩余可借册数仍能
+  覆盖该馆**有效已确认预约**（先惰性过期）。任一册不满足整箱拒绝，不会只移动
+  其余册；原有预约的分馆与期限不变。
+- 首次发交起箱内各册置 `in_transfer` 并写 `left/transfer` 库存事件；从首次发交
+  到最终验收或退货入库，途中和馆内待验的册都不属于任何分馆的可借库存。
+
+#### 9.2 逐段交接回执，签收才转移保管责任
+
+- 起运馆与中转馆每次发交都生成该段 `transfer_receipt`（初始 `open`），指定
+  接收馆凭**当段回执**对整箱签收（`.../receipts/{id}/sign`）后才取得保管责任。
+- 中转馆只交接**封箱**，不拆箱入库；直达或中转接力的最后一段由目的馆签收后
+  进入 `at_destination`。回执 `open` 时保管责任仍在发交馆。
+- 签收是一次性的：对已签收回执的重复请求读回原回执，不再移动实物。
+
+#### 9.3 一次开箱确认与拒收退货
+
+- 目的馆 `POST .../unboxing` 按箱逐册核对，每册必须登记为 `accepted` 或
+  `rejected`、且清单与装箱清单完全一致，才能一次确认开箱结果。
+- 接收册进目的馆可借库存（`entered/transfer`）并参与预约重分配；拒收册仍由
+  目的馆保管、仍不计入可借库存，须经**退货段**发交回起运馆。
+- 起运馆签收退货回执后，`POST .../return-confirm` 凭退货回执核对**全部**拒收册，
+  清单相符才重新入库；箱子随之 `closed`，每册留下 `accepted`/`returned` 的
+  最终去向，可凭箱号在 `GET /api/admin/transfers/{box_code}` 重读。
+
+#### 9.4 全程校验、幂等与并行
+
+- 别箱册码、错馆、错段或册码清单不符的请求一律拒绝（`ITEM_LIST_MISMATCH`、
+  `WRONG_BRANCH`、`TRANSFER_WRONG_SEGMENT` 等），不推进调拨。
+- 同一册不得同时处在两单已发交但尚未入库的调拨中（`COPY_ALREADY_IN_TRANSFER`）；
+  `in_transfer` 的册不能借出、取书或归还（`COPY_IN_TRANSFER`），同一册的调拨与
+  借出只有一个成功。
+- 已办理的签收、开箱结果、退货入库均不可变：迟到或重复请求读回原结果或被明确
+  拒绝，不再移动实物、不改原结果。
+- 调拨与借还、预约、盘点并行：真正出入库时预约按原规则更新；盘点依据
+  `stock_event` 仍能区分本次在库期间与调拨前的在库期间，拒收册即使很快回到
+  原馆，原盘点单也判为 `circulated`。旧库经 `init_db` 自动加宽 `copy.status`
+  与 `stock_event.reason` 的约束并补齐调拨表，既有数据全部保留。
+
 ## 目录结构
 ```
 app/
@@ -252,12 +303,15 @@ app/
   errors.py     共享的 ApiError
   engine.py     会话状态机 + 预约/取书引擎（事务、可见性投影、分配算法）
   inventory.py  分馆盘点引擎（开盘/扫描/结盘/处置/找回、库存事件流）
+  transfer.py   分馆调拨引擎（装箱/逐段回执/签收/开箱/拒收退回）
   schemas.py    HTTP 请求模型（extra=forbid）
   api/routes.py FastAPI 路由
   main.py       应用工厂
-tests/          114+ 个测试：图校验、可见性、交接、撤回、生命周期、预约分配、
-                取书核销、并发与压力、分馆盘点全流程与旧库迁移
+tests/          130+ 个测试：图校验、可见性、交接、撤回、生命周期、预约分配、
+                取书核销、并发与压力、分馆盘点全流程与旧库迁移、
+                分馆调拨全流程/接力/拒收退回/并发与旧库迁移
 examples/       示例流程 JSON
+docs/           馆员接口说明（含调拨接口 transfer_api.md）
 ```
 
 ## 运行
@@ -351,6 +405,14 @@ curl -X POST localhost:8000/api/admin/returns \
 | `POST /api/admin/inventories/{id}/dispose` | 确认整张报告，短缺转缺册（幂等） | — |
 | `POST /api/admin/recoveries` | 原馆扫描找回缺册，引用对应处置记录 | — |
 | `GET  /api/admin/dispositions/{id}` | 查询处置记录 | — |
+| `POST /api/admin/transfers` | 登记调拨箱（装箱清单 + 直达/中转行程，不占库存） | — |
+| `GET  /api/admin/transfers` | 调拨箱清单（可按 `status`/`branch_id` 过滤） | — |
+| `GET  /api/admin/transfers/{box_code}` | 凭箱号查保管方、下一步与各册最终去向 | — |
+| `POST /api/admin/transfers/{box_code}/dispatch` | 发交下一段（前进段/退货段），生成交接回执 | — |
+| `POST /api/admin/transfers/receipts/{id}/sign` | 接收馆凭当段回执签收整箱（幂等） | — |
+| `GET  /api/admin/transfers/receipts/{id}` | 重读交接回执 | — |
+| `POST /api/admin/transfers/{box_code}/unboxing` | 目的馆一次确认开箱逐册接收/拒收 | — |
+| `POST /api/admin/transfers/{box_code}/return-confirm` | 起运馆核对拒收册并重新入库 | — |
 | `POST /api/reservations` | 提交预约（书目 + 偏好分馆序列），返回预约凭证 | — |
 | `GET  /api/reservations/{id}` | 查看提议/状态/队列位置 | `X-Reservation-Token` |
 | `POST /api/reservations/{id}/confirm` | 确认当前提议（可带 `proposal_id`） | `X-Reservation-Token` |

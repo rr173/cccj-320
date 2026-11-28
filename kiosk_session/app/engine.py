@@ -630,6 +630,10 @@ def register_return(item_code: str, return_branch: str) -> dict:
             raise ApiError(409, "COPY_MISSING",
                            "a missing copy must be registered as a recovery "
                            "against its disposition, not a return")
+        if copy["status"] == "in_transfer":
+            raise ApiError(409, "COPY_IN_TRANSFER",
+                           "a copy sealed in a transfer box cannot be returned "
+                           "until it is checked back into a branch")
         if copy["status"] != "on_loan":
             raise ApiError(409, "COPY_NOT_ON_LOAN",
                            "this copy is not currently on loan")
@@ -687,6 +691,10 @@ def register_loan(reservation_id: str, item_code: str) -> dict:
         if copy["status"] == "missing":
             raise ApiError(409, "COPY_MISSING",
                            "this copy is marked missing and cannot be lent")
+        if copy["status"] == "in_transfer":
+            raise ApiError(409, "COPY_IN_TRANSFER",
+                           "this copy is sealed in a transfer box and cannot "
+                           "be lent")
         if copy["status"] != "available":
             raise ApiError(409, "COPY_NOT_AVAILABLE",
                            "this copy is already on loan")
@@ -1028,6 +1036,10 @@ def _pickup_error_code(conn: sqlite3.Connection, res: sqlite3.Row,
     if copy["status"] == "missing":
         return (409, "COPY_MISSING",
                 "scanned copy is marked missing and cannot be picked up")
+    if copy["status"] == "in_transfer":
+        return (409, "COPY_IN_TRANSFER",
+                "scanned copy is sealed in a transfer box and cannot be "
+                "picked up")
     if copy["status"] != "available":
         return (409, "COPY_NOT_AVAILABLE", "scanned copy is not on the shelf")
     return None

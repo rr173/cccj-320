@@ -108,12 +108,16 @@ CREATE TABLE IF NOT EXISTS catalog_title (
 -- up or proposed until a recovery brings them back.  ``current_disposition_id``
 -- points at the disposition that explains the copy's current non-available
 -- state (the latest marked-missing record while it stays missing).
+-- ``in_transfer`` copies are sealed inside a transfer box: from the first
+-- dispatch until the destination acceptance or the origin's return
+-- check-in they belong to no branch's borrowable stock and cannot be lent.
 CREATE TABLE IF NOT EXISTS copy (
     item_code   TEXT PRIMARY KEY,
     title_id    TEXT NOT NULL,
     branch_id   TEXT NOT NULL,
     status      TEXT NOT NULL DEFAULT 'available'
-                CHECK (status IN ('available', 'on_loan', 'missing')),
+                CHECK (status IN ('available', 'on_loan', 'missing',
+                                  'in_transfer')),
     current_disposition_id TEXT,
     created_at  TEXT NOT NULL
 );
@@ -220,7 +224,7 @@ CREATE TABLE IF NOT EXISTS stock_event (
     kind        TEXT NOT NULL CHECK (kind IN ('entered', 'left')),
     reason      TEXT NOT NULL CHECK (
                     reason IN ('checkout', 'return', 'marked_missing',
-                               'recovered')),
+                               'recovered', 'transfer')),
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_stock_event_copy
@@ -280,6 +284,91 @@ CREATE TABLE IF NOT EXISTS disposition (
 );
 CREATE INDEX IF NOT EXISTS idx_disposition_copy
     ON disposition(item_code, created_at);
+
+-- ------------------------------------------------------------------ --
+-- Inter-branch stock transfers (sealed boxes, optional relay branch)
+-- ------------------------------------------------------------------ --
+
+-- One transfer box registered by its origin branch.  Registration only
+-- records the packing manifest and the planned route; it never changes
+-- copy status or borrowable stock.  ``status`` drives the lifecycle:
+--   registered   – packed, never dispatched, still on the origin shelves;
+--   in_transit   – a forward leg is open or held by a relay branch;
+--   at_destination – the destination signed the last forward receipt and
+--                    the box awaits its one-shot opening confirmation;
+--   returning    – a return leg of rejected copies is underway;
+--   closed       – every copy reached a final outcome (accepted into the
+--                    destination, or checked back into the origin).
+-- The current custodian is derived from the latest segment receipt; the
+-- box carries no separately mutable custodian column so the receipt log
+-- always tells the same story.
+CREATE TABLE IF NOT EXISTS transfer_box (
+    box_code        TEXT PRIMARY KEY,
+    origin_branch   TEXT NOT NULL,
+    destination_branch TEXT NOT NULL,
+    transit_branch  TEXT,
+    status          TEXT NOT NULL
+                    CHECK (status IN ('registered', 'in_transit',
+                                      'at_destination', 'returning',
+                                      'at_origin', 'closed')),
+    opened_at       TEXT,
+    closed_at       TEXT,
+    unboxing_json   TEXT,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_box_status
+    ON transfer_box(status);
+
+-- Frozen packing manifest: one row per physical copy sealed in the box.
+-- Every later leg, opening and return check validates against this exact
+-- set, so a barcode from another box or a mismatched list can never move
+-- anything.  ``final_outcome`` is written once and never rewritten:
+--   accepted – into the destination's borrowable stock;
+--   returned – checked back into the origin's borrowable stock.
+CREATE TABLE IF NOT EXISTS transfer_item (
+    box_code       TEXT NOT NULL,
+    item_code      TEXT NOT NULL,
+    title_id       TEXT NOT NULL,
+    open_decision  TEXT CHECK (open_decision IN ('accepted', 'rejected')),
+    final_outcome  TEXT CHECK (final_outcome IN ('accepted', 'returned')),
+    PRIMARY KEY (box_code, item_code)
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_item_copy
+    ON transfer_item(item_code);
+
+-- One handoff receipt per physical leg.  A leg only exists once the
+-- sending branch dispatches the sealed box; the named receiving branch
+-- must present this exact receipt to sign for the whole box and thereby
+-- take custody.  Relay branches only ever handle sealed boxes, so a
+-- receipt's ``kind`` is ``forward`` until rejected copies go back via a
+-- ``return`` leg.  Signing is one-shot: a signed receipt is never mutated
+-- and a late/duplicated sign request cannot move the box again.
+CREATE TABLE IF NOT EXISTS transfer_receipt (
+    receipt_id      TEXT PRIMARY KEY,
+    box_code        TEXT NOT NULL,
+    segment_seq     INTEGER NOT NULL,
+    kind            TEXT NOT NULL CHECK (kind IN ('forward', 'return')),
+    from_branch     TEXT NOT NULL,
+    to_branch       TEXT NOT NULL,
+    status          TEXT NOT NULL
+                    CHECK (status IN ('open', 'signed')),
+    created_at      TEXT NOT NULL,
+    signed_at       TEXT,
+    UNIQUE (box_code, segment_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_receipt_box
+    ON transfer_receipt(box_code, segment_seq);
+
+-- One immutable row per copy of the destination's single opening
+-- confirmation.  The whole box is opened in one all-or-nothing decision:
+-- every manifest copy must appear exactly once before any row is written.
+CREATE TABLE IF NOT EXISTS transfer_unboxing (
+    box_code    TEXT NOT NULL,
+    item_code   TEXT NOT NULL,
+    decision    TEXT NOT NULL CHECK (decision IN ('accepted', 'rejected')),
+    decided_at  TEXT NOT NULL,
+    PRIMARY KEY (box_code, item_code)
+);
 """
 
 SEED_MEDIA = [
@@ -352,10 +441,69 @@ def _migrate_copy_table(conn: sqlite3.Connection) -> None:
             "created_at FROM copy WHERE status='available'")
 
 
+def _table_sql(conn: sqlite3.Connection, name: str) -> str | None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+        (name,)).fetchone()
+    return row["sql"] if row else None
+
+
+def _migrate_transfer_schema(conn: sqlite3.Connection) -> None:
+    """Upgrade a pre-transfer database in place.
+
+    Two CHECK constraints have to widen: ``copy.status`` gains
+    ``in_transfer`` and ``stock_event.reason`` gains ``transfer``.  SQLite
+    cannot alter a CHECK, so each affected table is rebuilt once while all
+    rows are preserved.  Databases created by the current schema already
+    carry the new constraints and are left untouched.
+    """
+    copy_sql = _table_sql(conn, "copy")
+    if copy_sql is not None and "in_transfer" not in copy_sql:
+        conn.execute("ALTER TABLE copy RENAME TO copy_pre_transfer")
+        conn.execute(
+            "CREATE TABLE copy ("
+            "item_code TEXT PRIMARY KEY, title_id TEXT NOT NULL, "
+            "branch_id TEXT NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'available' "
+            "CHECK (status IN ('available', 'on_loan', 'missing', "
+            "'in_transfer')), "
+            "current_disposition_id TEXT, created_at TEXT NOT NULL)")
+        conn.execute(
+            "INSERT INTO copy(item_code, title_id, branch_id, status, "
+            "current_disposition_id, created_at) "
+            "SELECT item_code, title_id, branch_id, status, "
+            "current_disposition_id, created_at FROM copy_pre_transfer")
+        conn.execute("DROP TABLE copy_pre_transfer")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_copy_title_branch "
+                     "ON copy(title_id, branch_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_copy_loan ON copy(status)")
+
+    event_sql = _table_sql(conn, "stock_event")
+    if event_sql is not None and "'transfer'" not in event_sql:
+        conn.execute("ALTER TABLE stock_event RENAME TO stock_event_pre_transfer")
+        conn.execute(
+            "CREATE TABLE stock_event ("
+            "event_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "item_code TEXT NOT NULL, branch_id TEXT NOT NULL, "
+            "kind TEXT NOT NULL CHECK (kind IN ('entered', 'left')), "
+            "reason TEXT NOT NULL CHECK (reason IN ('checkout', 'return', "
+            "'marked_missing', 'recovered', 'transfer')), "
+            "created_at TEXT NOT NULL)")
+        conn.execute(
+            "INSERT INTO stock_event(event_id, item_code, branch_id, kind, "
+            "reason, created_at) "
+            "SELECT event_id, item_code, branch_id, kind, reason, created_at "
+            "FROM stock_event_pre_transfer")
+        conn.execute("DROP TABLE stock_event_pre_transfer")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_event_copy "
+                     "ON stock_event(item_code, event_id)")
+
+
 def init_db(path: str | None = None) -> None:
     with db_conn(path) as conn:
         conn.executescript(SCHEMA_SQL)
         _migrate_copy_table(conn)
+        _migrate_transfer_schema(conn)
         if conn.execute("SELECT COUNT(*) AS c FROM medium").fetchone()["c"] == 0:
             conn.executemany(
                 "INSERT INTO medium(medium_id, kind, private_capable) "

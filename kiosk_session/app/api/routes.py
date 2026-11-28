@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Header, Response
 
-from .. import engine, inventory
+from .. import engine, inventory, transfer
 from ..database import db_conn
 from ..engine import ApiError
 from ..flow import FlowDef, save_flow
@@ -23,7 +23,10 @@ from ..schemas import (AnswerRequest, BranchRequest, CopyRequest, EndRequest,
                        InventoryScanRequest, MediumBranchRequest,
                        OccRequest, RegisterMediumRequest, ReservationRequest,
                        ReservationTokenRequest, ReturnRequest,
-                       StaffLoanRequest, StartSessionRequest, TitleRequest)
+                       StaffLoanRequest, StartSessionRequest,
+                       TransferDispatchRequest, TransferRegisterRequest,
+                       TransferReturnRequest, TransferSignRequest,
+                       TransferUnboxingRequest, TitleRequest)
 
 router = APIRouter(prefix="/api")
 
@@ -253,3 +256,59 @@ def register_recovery(req: InventoryRecoveryRequest):
 @router.get("/admin/dispositions/{disposition_id}")
 def get_disposition(disposition_id: str):
     return inventory.get_disposition(disposition_id)
+
+
+# --------------------------------------------------------------------------- #
+# inter-branch transfers (staff): sealed boxes with optional relay branch
+#
+# Registration only records the manifest/route; the first dispatch is the
+# point where copies leave borrowable stock.  Every leg has its own receipt
+# that the named receiving branch signs to take custody of the sealed box.
+# --------------------------------------------------------------------------- #
+
+
+@router.post("/admin/transfers", status_code=201)
+def register_transfer_box(req: TransferRegisterRequest):
+    return transfer.register_box(
+        req.box_code, req.origin_branch, req.destination_branch,
+        req.item_codes, req.transit_branch)
+
+
+@router.get("/admin/transfers")
+def list_transfer_boxes(status: str | None = None,
+                        branch_id: str | None = None):
+    return transfer.list_boxes(status, branch_id)
+
+
+@router.get("/admin/transfers/{box_code}")
+def get_transfer_box(box_code: str):
+    # Staff look a box up by its barcode to see who holds it, what the next
+    # required action is, and the final per-copy outcome.
+    return transfer.get_box(box_code)
+
+
+@router.post("/admin/transfers/{box_code}/dispatch", status_code=201)
+def dispatch_transfer_box(box_code: str, req: TransferDispatchRequest):
+    return transfer.dispatch_box(box_code, req.from_branch, req.to_branch)
+
+
+@router.post("/admin/transfers/receipts/{receipt_id}/sign")
+def sign_transfer_receipt(receipt_id: str, req: TransferSignRequest):
+    return transfer.sign_receipt(receipt_id, req.signing_branch)
+
+
+@router.get("/admin/transfers/receipts/{receipt_id}")
+def get_transfer_receipt(receipt_id: str):
+    return transfer.get_receipt(receipt_id)
+
+
+@router.post("/admin/transfers/{box_code}/unboxing")
+def confirm_transfer_unboxing(box_code: str, req: TransferUnboxingRequest):
+    return transfer.confirm_unboxing(
+        box_code, req.branch_id,
+        [line.model_dump() for line in req.decisions])
+
+
+@router.post("/admin/transfers/{box_code}/return-confirm")
+def confirm_transfer_return(box_code: str, req: TransferReturnRequest):
+    return transfer.confirm_return(box_code, req.branch_id, req.item_codes)
